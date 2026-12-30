@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OPPO A31 (MT6765) · Open Mapple Sydney Progress</title>
+  <meta name="description" content="Porting Open Mapple Sydney (iOS 16.7.16 / 20H392, xnu-8796) to the OPPO A31 (CPH2015 / MediaTek MT6765).">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>IOS-PORT-MAPLE</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#status">Status</a>
+        <a href="#touch">Touchscreen i4</a>
+        <a href="#patches">Patches</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="wrap">
+    <section class="hero">
+      <div class="eyebrow">iOS 16.7.16 Lock Screen Live on Hardware</div>
+      <h1><span>OPPO A31 · Open Mapple Sydney</span></h1>
+      <p class="lead">
+        Tracking our port of <strong>Open Mapple Sydney (iOS 16.7.16 / 20H392, Darwin Kernel 22.6.0 / xnu-8796)</strong>
+        to the physical <strong>OPPO A31 (<code>CPH2015</code>, MediaTek <code>MT6765V/CB</code>)</strong>.
+        Currently bringing up the <code>novatek,nf_nt36525b</code> (HLT no-flash) touchscreen.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress" target="_blank" rel="noreferrer">View Repository</a>
+        <a class="btn" href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/blob/main/PROGRESS.md" target="_blank" rel="noreferrer">Read PROGRESS.md</a>
+        <a class="btn" href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/tree/main/patches" target="_blank" rel="noreferrer">Browse Patches</a>
+      </div>
+
+      <div class="specs-strip">
+        <div class="spec"><div class="k">Device</div><div class="v">OPPO A31 (CPH2015)</div></div>
+        <div class="spec"><div class="k">SoC</div><div class="v">MT6765V/CB · Helio P35</div></div>
+        <div class="spec"><div class="k">Memory / Storage</div><div class="v">6 GiB RAM · 128 GiB eMMC</div></div>
+        <div class="spec"><div class="k">Target OS</div><div class="v">iOS 16.7.16 (20H392)</div></div>
+        <div class="spec"><div class="k">Panel / Touch</div><div class="v">720×1600 · NT36525B HLT</div></div>
+      </div>
+    </section>
+
+    <section id="status">
+      <div class="section-head">
+        <h2>Subsystem Status</h2>
+        <div class="filters" role="tablist" aria-label="Filter subsystems">
+          <button class="filter-btn active" data-filter="all">All</button>
+          <button class="filter-btn" data-filter="ok">Working</button>
+          <button class="filter-btn" data-filter="wip">In Progress</button>
+          <button class="filter-btn" data-filter="plan">Planned</button>
+        </div>
+      </div>
+
+      <div class="grid" id="subsystem-grid">
+        <article class="card" data-status="ok">
+          <div class="card-top"><h3>Display &amp; Lock Screen</h3><span class="badge ok">Working</span></div>
+          <p>Real iOS 16.7.16 Lock Screen (<code>4:21</code>) renders crisply at <code>720×1600</code> letterboxed (<code>mp_fb_letterbox=1</code>, <code>mp_fb_noconsole=1</code>).</p>
+        </article>
+        <article class="card" data-status="ok">
+          <div class="card-top"><h3>CPU / SMP</h3><span class="badge ok">Working</span></div>
+          <p>4/4 Cortex-A53 cores online (<code>cpus=4</code>, <code>MAPPLE_SMP_MAX_CPUS 8</code>). Verified 0 LSE instructions in kernel builds.</p>
+        </article>
+        <article class="card" data-status="ok">
+          <div class="card-top"><h3>MSDC0 eMMC Storage</h3><span class="badge ok">Working</span></div>
+          <p><code>CMD18</code> multi-block reads running with zero errors. <code>msdc_write_sector()</code> is bounds-checked to <code>xnusys</code> and gated on <code>mp_emmcrw=1</code>.</p>
+        </article>
+        <article class="card" data-status="ok">
+          <div class="card-top"><h3>Mapple USB Link</h3><span class="badge ok">Working</span></div>
+          <p>High-speed USB link (<code>1209:0002</code>, 480 Mbps) active with live <code>touch</code>, <code>nvt</code>, and read-only <code>emmc</code> bring-up commands.</p>
+        </article>
+        <article class="card" data-status="ok">
+          <div class="card-top"><h3>SpringBoard &amp; Migration</h3><span class="badge ok">Working</span></div>
+          <p><code>com.apple.migration.plist</code> (<code>LastSystemVersion = "20H392"</code>) and fixed <code>SpringBoard.plist</code> feature flags booting cleanly.</p>
+        </article>
+        <article class="card" data-status="wip">
+          <div class="card-top"><h3>Touchscreen (i4)</h3><span class="badge wip">In Progress</span></div>
+          <p><code>NT36525B.cpp</code> driver verified live: firmware passes CRC &amp; reaches <code>0xA3</code>, diagnosing internal <code>~530 ms</code> <code>0xFD→0xFE</code> reset.</p>
+        </article>
+        <article class="card" data-status="plan">
+          <div class="card-top"><h3>8-Core Bring-Up</h3><span class="badge plan">Planned</span></div>
+          <p>Scale from <code>cpus=4</code> to all 8 Cortex-A53 cores (<code>cpus=8</code>) once touchscreen input is stable.</p>
+        </article>
+        <article class="card" data-status="plan">
+          <div class="card-top"><h3>Polish &amp; Userland</h3><span class="badge plan">Planned</span></div>
+          <p>Stop <code>nanotimekitcompaniond</code> respawn loop, add Lock/Home wallpapers (1125×2436), and update release <code>boot-xnu.img</code>.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="touch">
+      <div class="section-head">
+        <h2>Active Bring-Up: <code>novatek,nf_nt36525b</code> (HLT No-Flash)</h2>
+        <p>Latest kernel SHA-256: <code>ce7ba3cf…f39</code> · 0 LSE instructions</p>
+      </div>
+
+      <p style="color: var(--muted); margin-top: 0;">
+        Live pinmux verified: <code>SPI3</code> on GPIO 21..24 (<code>MI=21</code>, <code>CSB=22</code>, <code>MO=23</code>, <code>CLK=24</code>),
+        <code>EINT 0</code> on GPIO 0, touch reset on GPIO 178. Exact firmware checksum (<code>0xff8f375e</code>),
+        chip trim ID (<code>0b 00 00 25 65 03</code>), and all 6 SRAM sections (<code>0 / 14,652</code> diffs) are verified live.
+      </p>
+
+      <div class="timeline" aria-label="Boot progression timeline">
+        <div class="tl-step">
+          <div class="tl-time">0 ms</div>
+          <div class="tl-state">st = 0xA0</div>
+          <div class="tl-desc"><code>a006ff0e</code> · <code>fwi=05fa</code> · <code>evt=7777…</code></div>
+        </div>
+        <div class="tl-step">
+          <div class="tl-time">25..242 ms</div>
+          <div class="tl-state">st = 0xA1</div>
+          <div class="tl-desc">Boot stage <code>08 → 0b → 0c → 0d</code></div>
+        </div>
+        <div class="tl-step">
+          <div class="tl-time">251 ms</div>
+          <div class="tl-state">st = 0xA2</div>
+          <div class="tl-desc"><code>a20eff0e</code> · <code>evt=ff77…</code></div>
+        </div>
+        <div class="tl-step ok">
+          <div class="tl-time">264..511 ms</div>
+          <div class="tl-state">st = 0xA3</div>
+          <div class="tl-desc">Normal run, <code>INT</code> high, handles host commands</div>
+        </div>
+        <div class="tl-step err">
+          <div class="tl-time">521..544 ms</div>
+          <div class="tl-state">0xFD → 0xFE</div>
+          <div class="tl-desc">Internal reset; <code>INT</code> toggles ~33 Hz</div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Experiment</th>
+              <th>Observed Result</th>
+              <th>Takeaway</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Chip ID trim (<code>0x1f64e</code>) &amp; FW checksum (<code>0x1cffc</code>)</td>
+              <td><code>0b 00 00 25 65 03</code> · <code>0xff8f375e</code></td>
+              <td>Exact <code>NT36525B</code> match and intact binary</td>
+            </tr>
+            <tr>
+              <td>Full SRAM readback (<code>table0/1</code>, <code>OVL0/1</code>, <code>DLM</code>)</td>
+              <td><strong>0 / 14,652</strong> byte diffs · <code>r_ilm=a9f33c80</code></td>
+              <td>Bit-exact upload verified</td>
+            </tr>
+            <tr>
+              <td><code>hc=0x00</code> + post-<code>0xA3</code> cmds (<code>0x22</code>, <code>0x66</code>, <code>0x13</code>, <code>0xAE</code>, <code>0x11</code>)</td>
+              <td><code>0x22 → 0xA1</code>, others clear <code>hc=0000</code>, then <code>0xFD→0xFE</code> at 521–544 ms</td>
+              <td>Firmware executes commands before resetting</td>
+            </tr>
+            <tr>
+              <td><code>hc=0x00</code> + <strong>1000 ms total SPI silence</strong></td>
+              <td>Still ends in <code>0xFE</code></td>
+              <td>Purely internal (not SPI polling / IRQ / page switch)</td>
+            </tr>
+            <tr>
+              <td><code>GPIO 178 = 1</code>, <code>BLD_CRC_EN=0</code>, <code>0x3f0fe=0xaa</code></td>
+              <td>All still end in <code>0xFE</code> at ~530 ms</td>
+              <td>Ruled out reset polarity, BLD CRC enable, and idle reset</td>
+            </tr>
+            <tr>
+              <td><code>hc=0xAE</code> at <code>t=0</code> (stock <code>0xa25f04</code>)</td>
+              <td>Stays at <code>0x9F</code> (no <code>0xFE</code>), mutates <code>0x3f104</code>/<code>0x3f124</code> each run</td>
+              <td>Top open clue to investigate next</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Safety &amp; Scope Rules:</strong>
+        <code>GPIO 45</code> (<code>lcd-reset-gpio</code>) is never toggled while the display is active.
+        No vendor firmware binaries (<code>FW_NF_NT36525B_HLT.bin</code>, <code>boot-stock.img</code>), disk images,
+        or device identifiers (serial, IMEI, ME_ID, SOC_ID, partition GUIDs) are ever committed to this repository.
+      </div>
+    </section>
+
+    <section id="patches">
+      <div class="section-head">
+        <h2>Patches &amp; Upstream Base Commits</h2>
+        <p>Applied on top of the upstream Open Mapple Sydney repositories</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Upstream Repository</th>
+              <th>Base Commit</th>
+              <th>Patch</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>open-mapple/xnu_kernel_mediatek-common</code></td>
+              <td><code>7bcdd75e</code></td>
+              <td><a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/blob/main/patches/kernel-mediatek-common.patch" target="_blank" rel="noreferrer">kernel-mediatek-common.patch</a></td>
+            </tr>
+            <tr>
+              <td><code>open-mapple/mapple_build</code></td>
+              <td><code>33366bc8</code></td>
+              <td><a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/blob/main/patches/build-mapple.patch" target="_blank" rel="noreferrer">build-mapple.patch</a></td>
+            </tr>
+            <tr>
+              <td><code>open-mapple/mapple_loader</code></td>
+              <td><code>6aafe417</code></td>
+              <td><a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/blob/main/patches/mapple-loader.patch" target="_blank" rel="noreferrer">mapple-loader.patch</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="color: var(--muted); font-size: 0.92rem; margin-top: 12px;">
+        New untracked drivers and tooling live in
+        <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/tree/main/new-files" target="_blank" rel="noreferrer"><code>new-files/</code></a>
+        (including <code>NT36525B.cpp</code>, <code>mtk_msdc.c</code>, <code>MT6765.h</code>, and <code>MASTER.arm64.mt6765</code>),
+        <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/tree/main/device/xnu_device_oppo_a31" target="_blank" rel="noreferrer"><code>device/xnu_device_oppo_a31/</code></a>,
+        <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/tree/main/soc/xnu_kernel_mediatek_mt6765" target="_blank" rel="noreferrer"><code>soc/xnu_kernel_mediatek_mt6765/</code></a>,
+        and <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress/tree/main/scripts" target="_blank" rel="noreferrer"><code>scripts/</code></a>.
+      </p>
+    </section>
+
+    <section id="roadmap">
+      <div class="section-head">
+        <h2>Next Steps</h2>
+      </div>
+      <ul class="checklist">
+        <li><span class="check-num">1</span><span>Investigate why <code>hc=0xAE</code> at <code>t=0</code> stops at <code>0x9F</code> and mutates <code>0x3f104</code>/<code>0x3f124</code> instead of advancing to <code>&gt;= 0xA0</code>.</span></li>
+        <li><span class="check-num">2</span><span>Check whether <code>OVL0</code>/<code>OVL1</code> timing, <code>SPI3</code> pin states/pulls, or a TDDI/display condition (<code>nt36525b_hdp_dsi_vdo_hlt_al2350</code>) triggers the <code>~530 ms</code> <code>0xFD→0xFE</code> reset.</span></li>
+        <li><span class="check-num">3</span><span>Once <code>0xA3</code> stays stable and real touch events arrive, enable <code>EINT 0</code> (or polling), auto-load firmware after root mount (keeping vendor firmware out of git), and clean up debug logs.</span></li>
+        <li><span class="check-num">4</span><span>Polish pass: stop <code>nanotimekitcompaniond</code> respawn loop, add Lock/Home wallpapers, test <code>cpus=8</code>, and update <code>boot-xnu.img</code> + <code>SHA256SUMS</code>.</span></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <div><strong>IOS-PORT-MAPLE</strong> · Open Mapple Sydney on OPPO A31 (<code>CPH2015</code> / <code>MT6765</code>)</div>
+      <div>Updated Dec 30, 2026 · <a href="https://github.com/IOS-PORT-MAPLE/oppo-a31-open-mapple-progress" target="_blank" rel="noreferrer">Source on GitHub</a></div>
+    </div>
+  </footer>
+
+  <script>
+    const buttons = document.querySelectorAll('.filter-btn');
+    const cards = document.querySelectorAll('#subsystem-grid .card');
+    buttons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        buttons.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const f = btn.dataset.filter;
+        cards.forEach((c) => {
+          c.classList.toggle('hidden', f !== 'all' && c.dataset.status !== f);
+        });
+      });
+    });
+  </script>
+</body>
+</html>
