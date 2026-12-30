@@ -1,6 +1,6 @@
 # Open Mapple Sydney — OPPO A31 (CPH2015 / MT6765) Port Progress
 
-**Website:** https://ios-port-maple.github.io/oppo-a31-open-mapple-progress/ (source in [`docs/`](docs/))
+**Website:** https://openmappleport.mtkmappleport.workers.dev/ (source in [`docs/`](docs/))
 
 Work-in-progress port of **Open Mapple Sydney (iOS 16.7.16 / 20H392, Darwin Kernel 22.6.0 / xnu-8796)** to the **OPPO A31 (`CPH2015`, MediaTek `MT6765V/CB` / Helio P35, 6 GiB RAM, 128 GiB eMMC, `oppo6765_19581`)**.
 
