@@ -1,0 +1,1306 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index c17d5a8..90af325 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -45,7 +45,7 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+ SFLAGS+= -include meta_features.h
+ 
+ # This provider is built into MT6781; other boards use their normal kext.
+-ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)
++ifneq ($(filter MT6781 MT6765,$(CURRENT_MACHINE_CONFIG)),)
+ KPTHREAD_ROOT = $(SRCROOT)/bsd/pthread/libpthread_staged
+ KPTHREAD_INC = -I$(KPTHREAD_ROOT) -I$(KPTHREAD_ROOT)/private -I$(KPTHREAD_ROOT)/include
+ kpthread_init.o_INCFLAGS = $(KPTHREAD_INC)
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0b34ea8..f3fe826 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,9 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/mtk_ufs.c			standard
++bsd/dev/mtk_msdc.c		standard
++bsd/dev/mt6765_msdc_io.c		standard
++bsd/dev/mt6765_msdc_gpt.c		standard
+ bsd/dev/proc_sampler.c			standard
+ bsd/dev/mt6358_gauge.c		standard
+ bsd/dev/usb_link.c			standard
+diff --git a/bsd/dev/usb_link.c b/bsd/dev/usb_link.c
+index 52e36bc..cb02024 100644
+--- a/bsd/dev/usb_link.c
++++ b/bsd/dev/usb_link.c
+@@ -12,7 +12,7 @@
+  * summary (the panic screen keeps it visible), 3 probe then start the
+  * "Mapple link" (step 2, below).
+  */
+-#if defined(ARM64_BOARD_CONFIG_MT6781)
++#if defined(ARM64_BOARD_CONFIG_MT6781) || defined(ARM64_BOARD_CONFIG_MT6765)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/debug.h>
+@@ -42,8 +42,13 @@ static void usblink_start(vm_offset_t tphy, vm_offset_t musb);
+ #define INFRA_CG_STA2   0xac
+ #define INFRA_CG_STA3   0xc8
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#define TPHY_PA         0x11cc0000u
++#define U2PORT          0x800           /* u2port0 inside the T-PHY block (MT6765) */
++#else
+ #define TPHY_PA         0x11ca0000u
+ #define U2PORT          0x300           /* u2port0 inside the T-PHY block */
++#endif
+ #define U3P_USBPHYACR0  0x000
+ #define U3P_USBPHYACR6  0x018
+ #define U3P_U2PHYACR4   0x020
+@@ -259,7 +264,11 @@ extern void mt6631_wifi_link(const char *args, char *out, size_t outLen);      /
+ extern void mtk_bt_link(const char *args, char *out, size_t outLen);           /* bsd/dev/mtk_bt.c */
+ extern void mtk_torch_link(const char *args, char *out, size_t outLen);        /* bsd/dev/mtk_torch.c */
+ extern void mtk_cam_link(const char *args, char *out, size_t outLen);          /* bsd/dev/mtk_cam.c */
+-extern void mapple_touch_link(char *out, size_t len);                           /* iokit/Kernel/arm/hid/ILI7807S.cpp */
++extern void mapple_touch_link(char *out, size_t len);                           /* iokit/Kernel/arm/hid/ILI7807S.cpp or NT36525B.cpp */
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++extern void mapple_nvt_link(const char *args, char *out, size_t outLen);        /* iokit/Kernel/arm/hid/NT36525B.cpp */
++extern int mtk_msdc_read_raw(uint32_t lba, uint8_t *buf);                       /* bsd/dev/mtk_msdc.c */
++#endif
+ extern void mapple_gpu_link(const char *args, char *out, size_t outLen);       /* iokit/Kernel/arm/MappleGPU.cpp */
+ extern void mt6781_cpufreq_link(const char *args, char *out, size_t outLen);   /* osfmk/arm64/mt6781_cpufreq.c */
+ extern void mapple_disp_link(const char *args, char *out, size_t outLen);      /* iokit/Kernel/arm/MappleFramebuffer.cpp */
+@@ -1741,6 +1750,41 @@ vl_command(void)
+ 		static char touch_reply[512];
+ 		mapple_touch_link(touch_reply, sizeof(touch_reply));
+ 		vl_reply("%s", touch_reply);
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	} else if (IS("nvt")) {
++		static char nvt_reply[4000];
++		mapple_nvt_link(rest, nvt_reply, sizeof(nvt_reply));
++		vl_reply("%s", nvt_reply);
++	} else if (IS("emmc")) {
++		uint64_t lba = 0, n = 1;
++		static uint8_t sec[512];
++		static char hex[4000];
++		if (!vl_arg(&rest, &lba)) {
++			vl_reply("emmc LBA [1..3] (read-only)\n");
++		} else {
++			if (vl_arg(&rest, &n)) {
++				if (n < 1) n = 1;
++				if (n > 3) n = 3;
++			}
++			size_t pos = 0;
++			int rc = 0;
++			for (uint64_t k = 0; k < n && pos + 1026 < sizeof(hex); k++) {
++				rc = mtk_msdc_read_raw((uint32_t)(lba + k), sec);
++				if (rc != 0) {
++					pos += (size_t)snprintf(hex + pos, sizeof(hex) - pos, "err %d at %llu\n", rc, (unsigned long long)(lba + k));
++					break;
++				}
++				for (int i = 0; i < 512; i++) {
++					static const char hx[] = "0123456789abcdef";
++					hex[pos++] = hx[sec[i] >> 4];
++					hex[pos++] = hx[sec[i] & 0xf];
++				}
++				hex[pos++] = '\n';
++			}
++			hex[pos] = '\0';
++			vl_reply("%s", hex);
++		}
++#endif
+ 	} else if (IS("bt")) {
+ 		static char bt_reply[256];
+ 		mtk_bt_link(rest, bt_reply, sizeof(bt_reply));
+@@ -2026,4 +2070,4 @@ usblink_start(vm_offset_t tphy, vm_offset_t musb)
+ 		thread_deallocate(thread);
+ 	}
+ }
+-#endif /* ARM64_BOARD_CONFIG_MT6781 */
++#endif /* ARM64_BOARD_CONFIG_MT6781 || ARM64_BOARD_CONFIG_MT6765 */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 7d05b41..f88d1b6 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -498,7 +498,9 @@ bsd_init(void)
+ #define bsd_init_kprintf(x, ...)
+ #endif
+ 
++	printf("[DBG] bsd_init: enter\n");
+ 	throttle_init();
++	printf("[DBG] bsd_init: after throttle_init\n");
+ 
+ 	printf(copyright);
+ 
+@@ -684,8 +686,10 @@ bsd_init(void)
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
++	printf("[DBG] bsd_init: before IOKitInitializeTime\n");
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
++	printf("[DBG] bsd_init: after IOKitInitializeTime\n");
+ 
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+@@ -800,8 +804,10 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling sysctl_mib_init\n");
+ 	sysctl_mib_init();
+ 
++	printf("[DBG] bsd_init: before bsd_autoconf\n");
+ 	bsd_init_kprintf("calling bsd_autoconf\n");
+ 	bsd_autoconf();
++	printf("[DBG] bsd_init: after bsd_autoconf\n");
+ 
+ #if CONFIG_DTRACE
+ 	dtrace_postinit();
+@@ -875,8 +881,10 @@ bsd_init(void)
+ 	while (TRUE) {
+ 		int err;
+ 
++		printf("[DBG] bsd_init: before setconf\n");
+ 		bsd_init_kprintf("calling setconf\n");
+ 		setconf();
++		printf("[DBG] bsd_init: after setconf\n");
+ #if CONFIG_NETBOOT
+ 		netboot = (mountroot == netboot_mountroot);
+ #endif
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index d64e93a..7317467 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7015,7 +7015,13 @@ load_init_program(proc_t p)
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	extern char mt6765_msdc_err[160];
++	panic("Process 1 exec of %s failed, errno %d [%s]",
++	    ((i == 0) ? "<null>" : init_programs[i - 1]), error, mt6765_msdc_err);
++#else
+ 	panic("Process 1 exec of %s failed, errno %d", ((i == 0) ? "<null>" : init_programs[i - 1]), error);
++#endif
+ }
+ 
+ /*
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 1879ea6..50c71e4 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1821,6 +1821,20 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 
+ 	sync(p, (void *)NULL, (int *)NULL);
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	extern char mt6765_last_uexc[160];
++	extern char mt6765_msdc_err[160];
++	if (p->p_exit_reason == OS_REASON_NULL) {
++		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason -- (sig %d st %d %s) [%s] m=[%s]",
++		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++		    mt6765_last_uexc, mt6765_msdc_err);
++	} else {
++		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s %s -- ns %d sc 0x%llx [%s] m=[%s]",
++		    ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""),
++		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++		    mt6765_last_uexc, mt6765_msdc_err);
++	}
++#else
+ 	if (p->p_exit_reason == OS_REASON_NULL) {
+ 		panic_with_options(0, NULL, DEBUGGER_OPTION_INITPROC_PANIC, "%s -- no exit reason available -- (signal %d, exit status %d %s)",
+ 		    prefix_str, WTERMSIG(rv), WEXITSTATUS(rv), ((proc_getcsflags(p) & CS_KILLED) ? "CS_KILLED" : ""));
+@@ -1830,6 +1844,7 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 		    prefix_str, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+ 		    exit_reason_desc ? exit_reason_desc : "none");
+ 	}
++#endif
+ }
+ 
+ void
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c063..e7b5b5c 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -69,6 +69,10 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ #include <kern/clock.h>
+ #include <sys/time.h>
+ 
++extern volatile uint64_t mt6765_dbg_irq_cnt;
++extern volatile uint64_t mt6765_dbg_vtimer_cnt;
++extern volatile uint32_t mt6765_dbg_last_intid;
++
+ void
+ IOKitInitializeTime( void )
+ {
+@@ -77,10 +81,19 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++	IOLog("[DBG] time: irqs=%llu vtimer=%llu last=%u daif=0x%llx ctl=0x%llx tval=0x%llx cnt=%llu grp1=0x%llx pmr=0x%llx\n",
++	    mt6765_dbg_irq_cnt, mt6765_dbg_vtimer_cnt, mt6765_dbg_last_intid,
++	    __builtin_arm_rsr64("DAIF"), __builtin_arm_rsr64("CNTV_CTL_EL0"),
++	    __builtin_arm_rsr64("CNTV_TVAL_EL0"), __builtin_arm_rsr64("CNTVCT_EL0"),
++	    __builtin_arm_rsr64("ICC_IGRPEN1_EL1"), __builtin_arm_rsr64("ICC_PMR_EL1"));
++
+ // RTC is not present on this target
+-#ifndef BCM2837
++#if !defined(BCM2837) && !defined(ARM64_BOARD_CONFIG_MT6765)
++	IOLog("[DBG] time: waitForService(IORTC, 30s)...\n");
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
++	IOLog("[DBG] time: waitForService done, irqs=%llu vtimer=%llu\n",
++	    mt6765_dbg_irq_cnt, mt6765_dbg_vtimer_cnt);
+ #endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+diff --git a/iokit/Kernel/arm/MappleCPU.cpp b/iokit/Kernel/arm/MappleCPU.cpp
+index 12a9fb9..100a560 100644
+--- a/iokit/Kernel/arm/MappleCPU.cpp
++++ b/iokit/Kernel/arm/MappleCPU.cpp
+@@ -75,16 +75,26 @@ MappleCPU::start(IOService *provider)
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	/* MT6765: MPIDR Aff1 = cluster (0..1), Aff0 = core (0..3). */
++	if (cpu->phys_id > 0x103 || (cpu->phys_id & 0xfc) != 0 ||
++	    topology->num_cpus > MAPPLE_SMP_MAX_CPUS) {
++#else
+ 	/* MPIDR Aff1 = core: 0x000-0x500 A55, 0x600/0x700 A76 */
+ 	if (cpu->phys_id > 0x700 || (cpu->phys_id & 0xff) != 0 ||
+ 	    topology->num_cpus > MAPPLE_SMP_MAX_CPUS) {
++#endif
+ 		panic("CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	cpuName = OSSymbol::withCStringNoCopy("Cortex-A53");
++#else
+ 	cpuName = OSSymbol::withCStringNoCopy("Kryo 470");
++#endif
+ 	if (cpuName == NULL) {
+ 		return false;
+ 	}
+@@ -167,11 +177,12 @@ MappleCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 			}
+ 			IOSleep(1);
+ 		}
+-		/* MIDR: implementer 0x41, part 0xd05 = Cortex-A55, 0xd0b = Cortex-A76 */
++		/* MIDR: implementer 0x41, part 0xd03 = Cortex-A53, 0xd05 = Cortex-A55, 0xd0b = Cortex-A76 */
+ 		IOLog("CPU: cpu=%u mpidr=0x%x midr=0x%08x (%s r%up%u) came alive; SGI1 OK\n",
+ 		    i, topology->cpus[i].phys_id, cpu->midr,
+ 		    ((cpu->midr >> 4) & 0xfff) == 0xd0b ? "A76" :
+-		    ((cpu->midr >> 4) & 0xfff) == 0xd05 ? "A55" : "?",
++		    ((cpu->midr >> 4) & 0xfff) == 0xd05 ? "A55" :
++		    ((cpu->midr >> 4) & 0xfff) == 0xd03 ? "A53" : "?",
+ 		    (cpu->midr >> 20) & 0xf, cpu->midr & 0xf);
+ 	}
+ 	/* Publish exactly once, after every selected CPU has completed initCPU(). */
+diff --git a/iokit/Kernel/arm/MappleFramebuffer.cpp b/iokit/Kernel/arm/MappleFramebuffer.cpp
+index a9034e2..1f5d443 100644
+--- a/iokit/Kernel/arm/MappleFramebuffer.cpp
++++ b/iokit/Kernel/arm/MappleFramebuffer.cpp
+@@ -637,6 +637,17 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	backlightStart();               /* 0191 */
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	/* Disable stale LK overlay layers (L1 has 2880 pitch; L2/L3 are top/bottom bands). */
++	if (dispMap() && fDisp[0] != 0) {
++		volatile uint32_t *src_con = (volatile uint32_t *)(fDisp[0] + 0x02c);
++		uint32_t con = *src_con;
++		if (con & ~1u) {
++			*src_con = con & 1u;
++			IOLog("FB: cleared stale LK OVL0 layers 0x%x -> 0x%x\n", con, con & 1u);
++		}
++	}
++#endif
+ 	IOLog("FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
+@@ -986,8 +997,33 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 		OSSafeReleaseNULL(s);
+ 	}
+-	if ((++mapple_fb_swap_count % 1000) == 0) {
+-		IOLog("FB: %llu swaps\n", mapple_fb_swap_count);
++	uint64_t sc = ++mapple_fb_swap_count;
++	if (sc == 1 || sc == 100 || (sc % 1000) == 0) {
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++		uint32_t sw = 0, sh = 0, sbpr = 0, sfmt = 0, sbpe = 0, soff = 0;
++		for (uint32_t layer = 0; layer < MAPPLE_FB_LAYERS; layer++) {
++			uint32_t id = get32(rec, 0x54 + 4 * layer);
++			if (!(mask & (1u << layer)) || id == 0) {
++				continue;
++			}
++			MappleSurface *s = mapple_surface_copy(id);
++			if (s != NULL) {
++				sw = s->width;
++				sh = s->height;
++				sbpr = s->bytesPerRow;
++				sfmt = s->pixelFormat;
++				sbpe = s->bytesPerElement;
++				soff = s->offset;
++				s->release();
++				break;
++			}
++		}
++		IOLog("FB: %llu swaps %ux%u/%u L=%ux%u lb=%dx%d s=%ux%u/%u f=%x b=%u o=%u\n",
++		    sc, fWidth, fHeight, fRowBytes, fLogicalW, fLogicalH, fLb.w, fLb.h,
++		    sw, sh, sbpr, sfmt, sbpe, soff);
++#else
++		IOLog("FB: %llu swaps\n", sc);
++#endif
+ 	}
+ }
+ 
+@@ -1370,10 +1406,17 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+ 
+ /* ---- direct scanout ---- */
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#define DISP_OVL0_PA            0x1400b000ull
++#define DISP_OVL0_2L_PA         0x1400c000ull
++#define SMI_LARB0_PA            0x14003000ull
++#define SMI_LARB1_PA            0x17010000ull
++#else
+ #define DISP_OVL0_PA            0x14005000ull
+ #define DISP_OVL0_2L_PA         0x14006000ull
+ #define SMI_LARB0_PA            0x14003000ull
+ #define SMI_LARB1_PA            0x14004000ull
++#endif
+ #define OVL_EN                  0x00c   /* bit 0 enable, bit 22 BYPASS_SHADOW */
+ #define OVL_ROI_SIZE            0x020
+ #define OVL_SRC_CON             0x02c   /* bit n: layer n */
+@@ -1395,7 +1438,11 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+ #define OVL_INT_FME_CPL         (1u << 1)       /* frame complete */
+ #define OVL_ADDCON_DBG          0x244   /* [12:0] x, [28:16] y of the pixel being blended */
+ /* 0189: DSI0 (Xiaomi viva-r-oss drivers/gpu/drm/mediatek/mtk_dsi.c, CONFIG_MACH_MT6781 offsets) */
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#define DISP_DSI0_PA            0x14014000ull
++#else
+ #define DISP_DSI0_PA            0x14013000ull
++#endif
+ #define DSI_START               0x000   /* bit 0 video start, bit 16 VM_CMD_START */
+ #define DSI_VM_CMD_START        (1u << 16)
+ #define DSI_INTSTA              0x00c   /* bit 5 VM_CMD_DONE (write 0 to clear) */
+@@ -1404,7 +1451,11 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+ #define DSI_VFP_NL              0x028
+ #define DSI_VM_CMD_CON          0x200   /* [0] enable, [1] long packet, [5] send in VFP, [15:8] type, [31:16] data/len */
+ #define DSI_VM_CMD_DATA0        0x208
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#define DISP_CCORR0_PA          0x14010000ull
++#else
+ #define DISP_CCORR0_PA          0x1400b000ull
++#endif
+ #define CCORR_CFG               0x020   /* bit 0 relay (bypass), bit 1 engine */
+ #define CCORR_COEF(n)           (0x080 + 4 * (n))
+ #define PANEL_LEVEL_MAX         2047
+@@ -1416,8 +1467,13 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+  */
+ #define DISP_MMSYS_PA           0x14000000ull
+ #define DISP_MUTEX_PA           0x14001000ull
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#define DISP_RDMA0_PA           0x1400d000ull
++#define DISP_RSZ0_PA            0x14015000ull
++#else
+ #define DISP_RDMA0_PA           0x14007000ull
+ #define DISP_RSZ0_PA            0x14008000ull
++#endif
+ #define D_MMSYS                 6       /* fDisp[] */
+ #define D_MUTEX                 7
+ #define D_RDMA0                 8
+diff --git a/iokit/Kernel/arm/MappleGIC.cpp b/iokit/Kernel/arm/MappleGIC.cpp
+index 3ae71d9..ac0aa3c 100644
+--- a/iokit/Kernel/arm/MappleGIC.cpp
++++ b/iokit/Kernel/arm/MappleGIC.cpp
+@@ -148,7 +148,9 @@ MappleGIC::start(IOService *provider)
+ 	    name->getCStringNoCopy(), fNumIntids, typer, rd32(GICD_CTLR));
+ 	name->release();
+ 	gMappleGIC = this;
++	IOLog("[DBG] GIC: calling registerService\n");
+ 	registerService();
++	IOLog("[DBG] GIC: start done\n");
+ 	return true;
+ }
+ 
+diff --git a/iokit/Kernel/arm/hid/ILI7807S.cpp b/iokit/Kernel/arm/hid/ILI7807S.cpp
+index 00e46ef..9cf1c08 100644
+--- a/iokit/Kernel/arm/hid/ILI7807S.cpp
++++ b/iokit/Kernel/arm/hid/ILI7807S.cpp
+@@ -713,6 +713,7 @@ ILI7807S::diag(char *out, size_t len)
+ 	    msSince(fLastReportAt), fAlive ? "answers" : "gone", fAsks, fAnswers, fResends);
+ }
+ 
++#if !defined(ARM64_BOARD_CONFIG_MT6765)
+ extern "C" void mapple_touch_link(char *out, size_t len);
+ 
+ extern "C" void
+@@ -724,3 +725,4 @@ mapple_touch_link(char *out, size_t len)
+ 	}
+ 	gTouch->diag(out, len);
+ }
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index ae37a47..8222008 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -44,7 +44,11 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = MappleCPU;"
+     "     'IOProviderClass' = IOPlatformDevice;"
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++    "     'IONameMatch'     = 'arm,cortex-a53';"
++#else
+     "     'IONameMatch'     = 'qcom,kryo470';"
++#endif
+     "     'IOProbeScore'    = 10000:32;"
+     "   },"
+     "   {"
+@@ -90,7 +94,11 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = MTKEINT;"
+     "     'IOProviderClass' = IOPlatformDevice;"
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++    "     'IONameMatch'     = 'mediatek,mt6765-eint';"
++#else
+     "     'IONameMatch'     = 'mediatek,mt6781-eint';"
++#endif
+     "   },"
+     "   {"
+     "     'IOClass'         = MT6358PMIC;"
+@@ -105,7 +113,11 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = MTKGPIO;"
+     "     'IOProviderClass' = IOPlatformDevice;"
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++    "     'IONameMatch'     = 'mediatek,mt6765-gpio';"
++#else
+     "     'IONameMatch'     = 'mediatek,mt6781-gpio';"
++#endif
+     "   },"
+     "   {"
+     "     'IOClass'         = MTKI2C;"
+@@ -122,6 +134,13 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOPlatformDevice;"
+     "     'IONameMatch'     = 'ilitek,ili7807s';"
+     "   },"
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++    "   {"
++    "     'IOClass'         = NT36525B;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'novatek,nf_nt36525b';"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = BQ27Z561Battery;"
+     "     'IOProviderClass' = MappleDTNub;"
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 240ae7c..380ad26 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -678,6 +678,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ 	int xchar, dchar;
+ 
++	printf("[DBG] IOFindBSDRoot: enter\n");
+ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
+ 	matching = IOService::serviceMatching(gIOResourcesKey);
+ 	assert(matching);
+@@ -690,6 +691,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 	matching->release();
+ 	matching = NULL;
++	printf("[DBG] IOFindBSDRoot: after IOBSD\n");
+ 
+ 	if (mountAttempts++) {
+ 		IOLog("mount(%d) failed\n", mountAttempts);
+@@ -766,6 +768,21 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++    if (strcmp(rdBootVar, "emmcroot0") == 0) {
++        extern int mtk_msdc_rootdev(dev_t *dev);
++        extern char mt6765_msdc_err[160];
++        OSSafeReleaseNULL(matching);
++        int error = mtk_msdc_rootdev(root);
++        if (error) {
++            panic("IOFindBSDRoot: MT6765 eMMC root unavailable: %d (%s)", error, mt6765_msdc_err);
++        }
++        strlcpy(rootName, rdBootVar, rootNameSize);
++        *oflags = 0;
++        goto iofrootx;
++    }
++#endif
++
+ #if defined(ARM64_BOARD_CONFIG_MT6781)
+ //
+ //	root on a GPT partition of the internal UFS (bsd/dev/mtk_ufs.c)
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 36812e1..06b2f3c 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -38,6 +38,7 @@ iokit/Kernel/arm/hid/MTKKeypad.cpp                              optional iokitcp
+ iokit/Kernel/arm/hid/MT6358Keys.cpp                            optional iokitcpp
+ iokit/Kernel/arm/hid/GT9896.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/ILI7807S.cpp                          optional iokitcpp
++iokit/Kernel/arm/hid/NT36525B.cpp                          optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+index 9b57f14..34ecfcf 100644
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -19,7 +19,7 @@ include $(MakeInc_def)
+ CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
+ SFLAGS+= -include meta_features.h
+ 
+-ifeq ($(CURRENT_MACHINE_CONFIG),MT6781)
++ifneq ($(filter MT6781 MT6765,$(CURRENT_MACHINE_CONFIG)),)
+ BEARSSL_AES_ROOT = $(SRCROOT)/libkern/crypto/bearssl
+ BEARSSL_AES_INC = -I$(BEARSSL_AES_ROOT)/inc -I$(BEARSSL_AES_ROOT)/src
+ bearssl_aes.o_INCFLAGS = $(BEARSSL_AES_INC)
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index a2ed7cb..bc2eb94 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE MT6781
++SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE MT6781 MT6765
+ 
+ endif
+ 
+@@ -62,6 +62,8 @@ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000 		-mcpu=apple-a14
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a
+ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+ MACHINE_FLAGS_ARM64_MT6781 = -DARM64_BOARD_CONFIG_MT6781                -march=armv8.2-a+crypto
++# MT6765 uses the generic Mapple MTK paths; use its own board header and ARMv8.0 CPU flags.
++MACHINE_FLAGS_ARM64_MT6765 = -DARM64_BOARD_CONFIG_MT6765 -DARM64_BOARD_CONFIG_MT6781 -mcpu=cortex-a53 -march=armv8-a+crypto+crc+nolse -mno-outline-atomics
+ 
+ 
+ #
+@@ -261,7 +263,7 @@ ifeq ($(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG),)
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := $(shell echo $(CURRENT_ARCH_CONFIG) | tr A-Z a-z)
+ ifneq ($(filter arm64,$(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)),)
+ # sweet's Cortex-A76/A55 have no pointer authentication: stay plain arm64
+-ifneq ($(CURRENT_MACHINE_CONFIG),MT6781)
++ifeq ($(filter MT6781 MT6765,$(CURRENT_MACHINE_CONFIG)),)
+ export ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG := arm64e
+ endif
+ endif
+@@ -330,12 +332,14 @@ LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY
+ ARM64_PLKSEG_ADDR  =0xfffffff004004000
+ ARM64_LINK_ADDR    =0xfffffff007004000
+ 
+-# Use ARM_LARGE_MEMORY config for all MacOSX targets.
++# Use ARM_LARGE_MEMORY for MacOSX targets except the MT6765 4K iOS port.
+ ifneq ($(filter $(PLATFORM),MacOSX),)
++ifneq ($(CURRENT_MACHINE_CONFIG),MT6765)
+ LARGE_MEMORY_DEFINE=-DARM_LARGE_MEMORY=1
+ ARM64_PLKSEG_ADDR  =0xfffffe0004004000
+ ARM64_LINK_ADDR    =0xfffffe0007004000
+ endif
++endif
+ 
+ 
+ CFLAGS_ARM64	= -Darm64 -DARM64 -D__ARM64__ -DLP64 -DPAGE_SIZE_FIXED -DVM_KERNEL_LINK_ADDRESS=$(ARM64_LINK_ADDR) \
+diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
+index da0bbba..6e2c6f6 100644
+--- a/osfmk/arm/commpage/commpage_asm.s
++++ b/osfmk/arm/commpage/commpage_asm.s
+@@ -273,7 +273,19 @@ _pfz_trylock_and_enqueue:
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
+ 	// Try to grab the lock
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++Lmt6765_enq_cas:
++	ldaxr	w10, [x3]
++	cbz		w10, Lmt6765_enq_store
++	clrex
++	b		Lmt6765_enq_done
++Lmt6765_enq_store:
++	stxr		w12, w11, [x3]
++	cbnz	w12, Lmt6765_enq_cas
++Lmt6765_enq_done:
++#else
+ 	casa	w10, w11, [x3]	 // Atomic CAS with acquire barrier
++#endif
+ 	cbz		w10, Ltrylock_enqueue_success
+ 
+ 	mov		x0, #-1			// Failed
+@@ -323,7 +335,19 @@ _pfz_trylock_and_dequeue:
+ 	mov		w10, wzr		 // unlock value = w10 = 0
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++Lmt6765_deq_cas:
++	ldaxr	w10, [x2]
++	cbz		w10, Lmt6765_deq_store
++	clrex
++	b		Lmt6765_deq_done
++Lmt6765_deq_store:
++	stxr		w12, w11, [x2]
++	cbnz	w12, Lmt6765_deq_cas
++Lmt6765_deq_done:
++#else
+ 	casa	w10, w11, [x2]	 // Atomic CAS with acquire barrier
++#endif
+ 	cbz		w10, Ltrylock_dequeue_success
+ 
+ 	mov		x0, #-1			// Failed
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 4dc5529..e2f1eb4 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10911,6 +10911,7 @@ pmap_create_commpages(vm_map_address_t *kernel_data_addr, vm_map_address_t *kern
+ 		// comm page, but with new leaf index we've just generated.
+ 		commpage_text_va = (_COMM_PAGE64_BASE_ADDRESS & ~pt_attr_leaf_index_mask(pt_attr));
+ 		commpage_text_va |= (text_leaf_index << pt_attr_leaf_shift(pt_attr));
++		commpage_text_va &= ~((vm_map_address_t)PAGE_SIZE - 1);
+ 	} while ((commpage_text_va == _COMM_PAGE64_BASE_ADDRESS) || (commpage_text_va == _COMM_PAGE64_RO_ADDRESS)); // Try again if we collide (should be unlikely)
+ 
+ 	// Assert that this is empty
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 75f3db0..55238f5 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -105,7 +105,10 @@
+ 
+ #if defined(__arm64__)
+ 
+-#if defined(ARM_LARGE_MEMORY)
++#if defined(MT6765)
++/* Four-KiB hardware pages require more L2 tables for this RAM window. */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#elif defined(ARM_LARGE_MEMORY)
+ /*
+  * 2 L1 tables (Linear KVA and V=P), plus 2*16 L2 tables map up to (16*64GB) 1TB of DRAM
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 71f819d..05f018f 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1970,22 +1970,28 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+  * Use the otherwise empty 32MB block above low globals and below gVirtBase
+  * for a Normal-NC framebuffer alias that survives bootstrap TTBR0 teardown.
+  */
++#if defined(MT6765)
++#define EARLY_CONSOLE_FB_VA (LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE)
++#else
+ #define EARLY_CONSOLE_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
++#endif
+ 
+ static void
+ early_console_map_final(void)
+ {
+ 	const vm_map_address_t va = EARLY_CONSOLE_FB_VA;
+-	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
++	assert(va + (ARM_TT_L2_SIZE * EARLY_CONSOLE_FB_BLOCKS) <= gVirtBase);
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+-	assert(*slot == ARM_TTE_EMPTY);
+-	*slot = EARLY_CONSOLE_FB_BLOCK | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+-	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+-	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
+-	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	for (unsigned int i = 0; i < EARLY_CONSOLE_FB_BLOCKS; i++) {
++		assert(slot[i] == ARM_TTE_EMPTY);
++		slot[i] = (EARLY_CONSOLE_FB_BLOCK + (uint64_t)i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++	}
+ 	__asm__ volatile("dsb ishst" ::: "memory");
+ }
+ #endif
+diff --git a/osfmk/arm64/early_console.c b/osfmk/arm64/early_console.c
+index cbf21b5..08ef7fb 100644
+--- a/osfmk/arm64/early_console.c
++++ b/osfmk/arm64/early_console.c
+@@ -13,10 +13,16 @@
+ 
+ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)EARLY_CONSOLE_FB_PHYS;
+ #define EARLY_FB early_fb
+-#define EARLY_WIDTH 1080u
++#define EARLY_WIDTH EARLY_CONSOLE_FB_WIDTH
+ #define EARLY_HEIGHT EARLY_CONSOLE_FB_ROWS
+ #define EARLY_STRIDE (EARLY_CONSOLE_FB_ROWBYTES / 4)
++#if defined(MT6765)
++#define EARLY_SCALE 1u
++#define EARLY_BAR_W 32u
++#else
+ #define EARLY_SCALE 2u
++#define EARLY_BAR_W 48u
++#endif
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+ #define EARLY_ROWS ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
+@@ -25,7 +31,11 @@ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)EARLY_CONSO
+ extern unsigned char iso_font[256 * 16];
+ 
+ /* Initialized data must remain writable until disable, including panics. */
++#if defined(MT6765)
++static unsigned int early_row = 4, early_col = 2;
++#else
+ static unsigned int early_row, early_col;
++#endif
+ static unsigned int early_started, early_disabled, early_panicking;
+ 
+ static void
+@@ -94,12 +104,16 @@ early_console_mark(unsigned int stage, const char *label)
+ 	}
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ 	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+-		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
++		for (unsigned int x = stage * EARLY_BAR_W; x < (stage + 1) * EARLY_BAR_W; x++) {
+ 			EARLY_FB[y * EARLY_STRIDE + x] = color;
+ 		}
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	#if defined(MT6765)
++	early_console_string("MT6765 EARLY ");
++#else
+ 	early_console_string("MT6781 EARLY ");
++#endif
+ 	if (stage >= 10) {
+ 		early_console_putc((char)('0' + stage / 10));
+ 	}
+diff --git a/osfmk/arm64/early_console.h b/osfmk/arm64/early_console.h
+index 2406ce2..412fb49 100644
+--- a/osfmk/arm64/early_console.h
++++ b/osfmk/arm64/early_console.h
+@@ -15,10 +15,21 @@
+  * part of the TEE carve-out (0x7aa00000-), so it is mapped as Device memory:
+  * no speculative reads into secure DRAM.
+  */
++#if defined(MT6765)
++#define EARLY_CONSOLE_FB_PHYS     0x7b2b0000ULL
++#define EARLY_CONSOLE_FB_BLOCK    0x7b200000ULL
++#define EARLY_CONSOLE_FB_ROWBYTES 2944u
++#define EARLY_CONSOLE_FB_ROWS     1600u
++#define EARLY_CONSOLE_FB_WIDTH    720u
++#define EARLY_CONSOLE_FB_BLOCKS   3u
++#else
+ #define EARLY_CONSOLE_FB_PHYS     0x7bc10000ULL
+ #define EARLY_CONSOLE_FB_BLOCK    0x7a000000ULL
+ #define EARLY_CONSOLE_FB_ROWBYTES 4352u
+ #define EARLY_CONSOLE_FB_ROWS     948u
++#define EARLY_CONSOLE_FB_WIDTH    1080u
++#define EARLY_CONSOLE_FB_BLOCKS   1u
++#endif
+ void early_console_mark(unsigned int stage, const char *label);
+ void early_console_putc(char c);
+ void early_console_panic(const char *fmt, va_list *args);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 128923e..9fc9c6e 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -879,6 +879,211 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+  */
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++#include <kern/locks.h>
++
++char mt6765_last_uexc[160];
++static LCK_GRP_DECLARE(mt6765_lse_grp, "mt6765_lse");
++static LCK_MTX_DECLARE(mt6765_lse_mtx, &mt6765_lse_grp);
++
++static inline uint64_t
++mt6765_get_xn(arm_saved_state_t *state, unsigned int reg)
++{
++	return reg == 31 ? get_saved_state_sp(state) : get_saved_state_reg(state, reg);
++}
++
++static inline uint64_t
++mt6765_get_x(arm_saved_state_t *state, unsigned int reg)
++{
++	return reg == 31 ? 0ULL : get_saved_state_reg(state, reg);
++}
++
++static inline void
++mt6765_set_x(arm_saved_state_t *state, unsigned int reg, uint64_t val)
++{
++	if (reg != 31) {
++		set_saved_state_reg(state, reg, val);
++	}
++}
++
++static inline uint64_t
++mt6765_sext(uint64_t v, unsigned int nbytes)
++{
++	switch (nbytes) {
++	case 1: return (uint64_t)(int64_t)(int8_t)v;
++	case 2: return (uint64_t)(int64_t)(int16_t)v;
++	case 4: return (uint64_t)(int64_t)(int32_t)v;
++	default: return v;
++	}
++}
++
++static inline uint64_t
++mt6765_mask(uint64_t v, unsigned int nbytes)
++{
++	switch (nbytes) {
++	case 1: return v & 0xffULL;
++	case 2: return v & 0xffffULL;
++	case 4: return v & 0xffffffffULL;
++	default: return v;
++	}
++}
++
++static bool
++mt6765_emulate_user_instr(arm_saved_state_t *state, uint32_t instr)
++{
++	static uint32_t emu_logged;
++	uint64_t pc = get_saved_state_pc(state);
++	unsigned int rn = (instr >> 5) & 0x1f;
++	unsigned int rt = instr & 0x1f;
++	unsigned int rs = (instr >> 16) & 0x1f;
++	unsigned int size = (instr >> 30) & 3;
++	unsigned int nbytes = 1u << size;
++	uint64_t addr = mt6765_get_xn(state, rn);
++
++	/* ARMv8.3-A LDAPR/LDAPRH/LDAPRB: size 111 0 00 1 0 1 11111 1100 00 Rn Rt */
++	if ((instr & 0x3ffffc00u) == 0x38bfc000u) {
++		uint64_t oldv = 0;
++		if (copyin((user_addr_t)addr, &oldv, nbytes) != 0) {
++			return false;
++		}
++		__builtin_arm_dmb(DMB_ISHLD);
++		mt6765_set_x(state, rt, mt6765_mask(oldv, nbytes));
++		set_saved_state_pc(state, pc + 4);
++		if (emu_logged < 4) {
++			emu_logged++;
++			printf("[LSE-EMU] LDAPR pc=0x%llx instr=0x%08x\n",
++			    (unsigned long long)pc, instr);
++		}
++		return true;
++	}
++
++	/* ARMv8.1-A LSE atomics (LDADD/CLR/EOR/SET/SMAX/SMIN/UMAX/UMIN/ST* and SWP) */
++	if ((instr & 0x3f200c00u) == 0x38200000u) {
++		unsigned int o3 = (instr >> 15) & 1;
++		unsigned int opc = (instr >> 12) & 7;
++		if (o3 == 1 && opc != 0) {
++			return false;
++		}
++		uint64_t arg = mt6765_mask(mt6765_get_x(state, rs), nbytes);
++		uint64_t oldv = 0, newv = 0;
++
++		lck_mtx_lock(&mt6765_lse_mtx);
++		if (copyin((user_addr_t)addr, &oldv, nbytes) != 0) {
++			lck_mtx_unlock(&mt6765_lse_mtx);
++			return false;
++		}
++		oldv = mt6765_mask(oldv, nbytes);
++		if (o3 == 1) {
++			newv = arg; /* SWP */
++		} else {
++			switch (opc) {
++			case 0: newv = oldv + arg; break; /* ADD */
++			case 1: newv = oldv & ~arg; break; /* CLR */
++			case 2: newv = oldv ^ arg; break; /* EOR */
++			case 3: newv = oldv | arg; break; /* SET */
++			case 4: { /* SMAX */
++				int64_t a = (int64_t)mt6765_sext(oldv, nbytes);
++				int64_t b = (int64_t)mt6765_sext(arg, nbytes);
++				newv = (uint64_t)(a > b ? a : b);
++				break;
++			}
++			case 5: { /* SMIN */
++				int64_t a = (int64_t)mt6765_sext(oldv, nbytes);
++				int64_t b = (int64_t)mt6765_sext(arg, nbytes);
++				newv = (uint64_t)(a < b ? a : b);
++				break;
++			}
++			case 6: newv = oldv > arg ? oldv : arg; break; /* UMAX */
++			case 7: newv = oldv < arg ? oldv : arg; break; /* UMIN */
++			}
++		}
++		newv = mt6765_mask(newv, nbytes);
++		if (copyout(&newv, (user_addr_t)addr, nbytes) != 0) {
++			lck_mtx_unlock(&mt6765_lse_mtx);
++			return false;
++		}
++		lck_mtx_unlock(&mt6765_lse_mtx);
++		__builtin_arm_dmb(DMB_ISH);
++		mt6765_set_x(state, rt, oldv);
++		set_saved_state_pc(state, pc + 4);
++		if (emu_logged < 4) {
++			emu_logged++;
++			printf("[LSE-EMU] ATOM pc=0x%llx instr=0x%08x\n",
++			    (unsigned long long)pc, instr);
++		}
++		return true;
++	}
++
++	/* ARMv8.1-A CAS / CASA / CASL / CASAL */
++	if ((instr & 0x3fa07c00u) == 0x08a07c00u) {
++		uint64_t cmpv = mt6765_mask(mt6765_get_x(state, rs), nbytes);
++		uint64_t newv = mt6765_mask(mt6765_get_x(state, rt), nbytes);
++		uint64_t oldv = 0;
++
++		lck_mtx_lock(&mt6765_lse_mtx);
++		if (copyin((user_addr_t)addr, &oldv, nbytes) != 0) {
++			lck_mtx_unlock(&mt6765_lse_mtx);
++			return false;
++		}
++		oldv = mt6765_mask(oldv, nbytes);
++		if (oldv == cmpv && copyout(&newv, (user_addr_t)addr, nbytes) != 0) {
++			lck_mtx_unlock(&mt6765_lse_mtx);
++			return false;
++		}
++		lck_mtx_unlock(&mt6765_lse_mtx);
++		__builtin_arm_dmb(DMB_ISH);
++		mt6765_set_x(state, rs, oldv);
++		set_saved_state_pc(state, pc + 4);
++		if (emu_logged < 4) {
++			emu_logged++;
++			printf("[LSE-EMU] CAS pc=0x%llx instr=0x%08x\n",
++			    (unsigned long long)pc, instr);
++		}
++		return true;
++	}
++
++	/* ARMv8.1-A CASP / CASPA / CASPL / CASPAL */
++	if ((instr & 0xbfa07c00u) == 0x08207c00u && !(rs & 1) && !(rt & 1)) {
++		unsigned int sz = (instr >> 30) & 1;
++		unsigned int wbytes = sz ? 8u : 4u;
++		uint64_t c0 = mt6765_mask(mt6765_get_x(state, rs), wbytes);
++		uint64_t c1 = mt6765_mask(mt6765_get_x(state, rs + 1), wbytes);
++		uint64_t n0 = mt6765_mask(mt6765_get_x(state, rt), wbytes);
++		uint64_t n1 = mt6765_mask(mt6765_get_x(state, rt + 1), wbytes);
++		uint64_t o0 = 0, o1 = 0;
++
++		lck_mtx_lock(&mt6765_lse_mtx);
++		if (copyin((user_addr_t)addr, &o0, wbytes) != 0 ||
++		    copyin((user_addr_t)(addr + wbytes), &o1, wbytes) != 0) {
++			lck_mtx_unlock(&mt6765_lse_mtx);
++			return false;
++		}
++		o0 = mt6765_mask(o0, wbytes);
++		o1 = mt6765_mask(o1, wbytes);
++		if (o0 == c0 && o1 == c1) {
++			if (copyout(&n0, (user_addr_t)addr, wbytes) != 0 ||
++			    copyout(&n1, (user_addr_t)(addr + wbytes), wbytes) != 0) {
++				lck_mtx_unlock(&mt6765_lse_mtx);
++				return false;
++			}
++		}
++		lck_mtx_unlock(&mt6765_lse_mtx);
++		__builtin_arm_dmb(DMB_ISH);
++		mt6765_set_x(state, rs, o0);
++		mt6765_set_x(state, rs + 1, o1);
++		set_saved_state_pc(state, pc + 4);
++		if (emu_logged < 4) {
++			emu_logged++;
++			printf("[LSE-EMU] CASP pc=0x%llx instr=0x%08x\n",
++			    (unsigned long long)pc, instr);
++		}
++		return true;
++	}
++
++	return false;
++}
++#endif /* ARM64_BOARD_CONFIG_MT6765 */
++
+ static void
+ handle_uncategorized(arm_saved_state_t *state)
+ {
+@@ -960,6 +1165,21 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		codes[0] = EXC_ARM_BREAKPOINT;
+ 		codes[1] = instr;
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++		if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++		    mt6765_emulate_user_instr(state, instr)) {
++			return;
++		}
++		snprintf(mt6765_last_uexc, sizeof(mt6765_last_uexc),
++		    "SIGILL pc=0x%llx in=0x%08x",
++		    (unsigned long long)get_saved_state_pc(state), instr);
++		static uint32_t sigill_logs;
++		if (sigill_logs < 16) {
++			sigill_logs++;
++			printf("[SIGILL] pc=0x%llx instr=0x%08x\n",
++			    (unsigned long long)get_saved_state_pc(state), instr);
++		}
++#endif
+ 		codes[1] = instr;
+ 	}
+ 
+@@ -1482,6 +1702,17 @@ handle_user_abort(arm_saved_state_t *state, uint32_t esr, vm_offset_t fault_addr
+ 		exc |= EXC_PTRAUTH_BIT;
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	{
++		uint32_t uin = 0;
++		COPYIN(get_saved_state_pc(state), (char *)&uin, sizeof(uin));
++		snprintf(mt6765_last_uexc, sizeof(mt6765_last_uexc),
++		    "UABT pc=0x%llx far=0x%llx esr=0x%x c0=0x%llx in=0x%08x",
++		    (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)fault_addr, esr,
++		    (unsigned long long)codes[0], uin);
++	}
++#endif
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+@@ -1847,6 +2078,10 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ 	__builtin_unreachable();
+ }
+ 
++volatile uint64_t mt6765_dbg_irq_cnt;
++volatile uint64_t mt6765_dbg_vtimer_cnt;
++volatile uint32_t mt6765_dbg_last_intid;
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1864,10 +2099,13 @@ sleh_irq(arm_saved_state_t *state)
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
+ 
++	mt6765_dbg_irq_cnt++;
++	mt6765_dbg_last_intid = intid;
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+ 	}
+ 	if (intid == mapple_vtimer_intid) {
++		mt6765_dbg_vtimer_cnt++;
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9eed147..57f47c9 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -515,10 +515,17 @@ LEXT(start_first_cpu)
+ 
+ #if defined(MT6781) && defined(VIVA_EARLY_CONSOLE)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
++#if defined(MT6765)
++	MOV64	x0, (0x7b2b0000 + 1568 * 2944)	/* Oppo A31 LK framebuffer, pitch 736 px */
++	mov		w1, #-1
++	mov		x2, #32
++	mov		x4, #2944
++#else
+ 	MOV64	x0, (0x7bc10000 + 2368 * 4352)	/* viva LK framebuffer, pitch 1088 px */
+ 	mov		w1, #-1
+ 	mov		x2, #32
+ 	mov		x4, #4352
++#endif
+ Lmapple_mark_row:
+ 	mov		x3, #64
+ 	mov		x5, x0
+@@ -686,6 +693,31 @@ Lkernelcache_base_found:
+ 	 * MT6781 uses 16K pages and all bring-up RAM is below 4GB, so the first
+ 	 * V=P L2 page is bootstrap_pagetables + 2*PGBYTES.
+ 	 */
++#if defined(MT6765)
++	/* 4 KiB pages: RAM starts at L1[3] (0xc0000000), FB is at L1[0] (0x7b2b0000..0x7b728000). */
++	add		x13, x25, #(32 * PGBYTES)
++	mov		x10, x13
++	mov		x11, #(PGBYTES / 8)
++Lmt6765_fb_l2_zero:
++	str		xzr, [x10], #8
++	subs	x11, x11, #1
++	b.ne	Lmt6765_fb_l2_zero
++	and		x12, x13, #(ARM_TTE_TABLE_MASK)
++	orr		x12, x12, #(ARM_TTE_TYPE_TABLE | ARM_TTE_VALID)
++	str		x12, [x25, #8]	/* L1[1]: 0x40000000..0x7fffffff on 4 KiB pages */
++	MOV64	x10, 0x7b200000
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	add		x11, x11, #0x200000
++	add		x12, x12, #1
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++	add		x11, x11, #0x200000
++	add		x12, x12, #1
++	str		x11, [x13, x12, lsl #TTE_SHIFT]
++#else
+ 	MOV64	x10, 0x7a000000	/* 32MB block holding the viva framebuffer start */
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_DISABLE) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+@@ -693,6 +725,7 @@ Lkernelcache_base_found:
+ 	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+ 	add		x13, x25, #(2 * PGBYTES)
+ 	str		x11, [x13, x12, lsl #TTE_SHIFT]
++#endif
+ #endif
+ 
+ 	/* Ensure TTEs are visible */
+@@ -832,10 +865,44 @@ common_start:
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++#if defined(MT6765) && defined(VIVA_EARLY_CONSOLE)
++	/* Stage 0b (green): right before enabling MMU */
++	MOV64	x10, (0x7b2b0000 + 1568 * 2944 + 64 * 4)
++	MOV64	x11, 0xff00ff00
++	mov		x12, #32
++Lmt6765_0b_row:
++	mov		x13, #64
++	mov		x14, x10
++Lmt6765_0b_px:
++	str		w11, [x14], #4
++	subs	x13, x13, #1
++	b.ne	Lmt6765_0b_px
++	add		x10, x10, #2944
++	subs	x12, x12, #1
++	b.ne	Lmt6765_0b_row
++	dsb		sy
++#endif
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++#if defined(MT6765) && defined(VIVA_EARLY_CONSOLE)
++	/* Stage 0c (cyan): MMU + caches ON, via V=P Device mapping */
++	MOV64	x10, (0x7b2b0000 + 1568 * 2944 + 128 * 4)
++	MOV64	x11, 0xff00ffff
++	mov		x12, #32
++Lmt6765_0c_row:
++	mov		x13, #64
++	mov		x14, x10
++Lmt6765_0c_px:
++	str		w11, [x14], #4
++	subs	x13, x13, #1
++	b.ne	Lmt6765_0c_px
++	add		x10, x10, #2944
++	subs	x12, x12, #1
++	b.ne	Lmt6765_0c_row
++	dsb		sy
++#endif
+ 
+ #if !VMAPPLE && !defined(MT6781)
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index bec97fb..9692daa 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -769,8 +769,10 @@ kernel_bootstrap_thread(void)
+ #endif /* CONFIG_XNUPOST */
+ 
+ #ifdef  IOKIT
++	printf("[DBG] startup: before PE_lockdown_iokit\n");
+ 	kernel_bootstrap_log("PE_lockdown_iokit");
+ 	PE_lockdown_iokit();
++	printf("[DBG] startup: after PE_lockdown_iokit\n");
+ #endif
+ 	/*
+ 	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
+@@ -787,6 +789,7 @@ kernel_bootstrap_thread(void)
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++	printf("[DBG] startup: before bsd_init\n");
+ 	bsd_init();
+ #endif
+ 
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 182b44a..c0a7857 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -160,7 +160,7 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_GUARD_SPARSE       (64  * 1024)
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ 
+-#if XNU_PLATFORM_MacOSX
++#if XNU_PLATFORM_MacOSX && !defined(ARM64_BOARD_CONFIG_MT6765)
+ #define ZONE_MAP_MAX            (32ULL << 30)
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else /* XNU_PLATFORM_MacOSX */
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index c013288..04e247c 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -133,7 +133,7 @@ extern int PAGE_SHIFT_CONST;
+ 
+ /* system-wide values */
+ #define MACH_VM_MIN_ADDRESS_RAW 0x0ULL
+-#if defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)
++#if (defined(XNU_PLATFORM_MacOSX) || defined(XNU_PLATFORM_DriverKit)) && !defined(ARM64_BOARD_CONFIG_MT6765)
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #else
+ #define MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000ULL
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 1e7ca07..ccb179b 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -811,7 +811,7 @@ vm_compressor_set_size(void)
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_MT6765)
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index a93ab81..184444e 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3568,6 +3568,12 @@ kmem_add_extra_claims(void)
+ 	 * Add claims for kmem's ranges
+ 	 */
+ 	data_range_size += kmem_add_ptr_claims();
++#if defined(ARM64_BOARD_CONFIG_MT6765)
++	/* Reserve KVA headroom for boot/fuzz alignment on 4 KiB page non-ARM_LARGE_MEMORY maps. */
++	if (data_range_size > (8ULL << 30)) {
++		data_range_size = (8ULL << 30);
++	}
++#endif
+ 	assert(data_range_size + sprayqtn_range_size +
+ 	    ((ptr_range_size + kmem_meta_size) * kmem_ptr_ranges) <=
+ 	    largest_free_size);
+@@ -3641,8 +3647,9 @@ kmem_scramble_ranges(void)
+ 		struct mach_vm_range *sp_range = sp.kc_range;
+ 		if (vm_map_locate_space(kernel_map, sp.kc_size, 0,
+ 		    VM_MAP_KERNEL_FLAGS_ANYWHERE(), &start, NULL) != KERN_SUCCESS) {
+-			panic("kmem_range_init: vm_map_locate_space failing for claim %s",
+-			    sp.kc_name);
++			panic("kmem_range_init: vm_map_locate_space failing for claim %s sz=%#llx start=%#llx min=%#llx max=%#llx",
++			    sp.kc_name, (unsigned long long)sp.kc_size, (unsigned long long)start,
++			    (unsigned long long)kernel_map->min_offset, (unsigned long long)kernel_map->max_offset);
+ 		}
+ 
+ 		end = start + sp.kc_size;
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index f58779a..a2fcd4b 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -18,7 +18,8 @@ PRIVATE_KERNELFILES = \
+ 	H13.h \
+ 	VMAPPLE.h \
+ 	BCM2837.h \
+-	MT6781.h
++	MT6781.h \
++	MT6765.h
+ 
+ 
+ # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index d8e823a..ad00e0c 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -98,7 +98,11 @@
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+ 
+ #ifdef ARM64_BOARD_CONFIG_MT6781
++#ifdef ARM64_BOARD_CONFIG_MT6765
++#include <pexpert/arm64/MT6765.h>
++#else
+ #include <pexpert/arm64/MT6781.h>
++#endif
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8

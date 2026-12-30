@@ -1,0 +1,153 @@
+diff --git a/core/mka.sh b/core/mka.sh
+index 0130469..3472a02 100755
+--- a/core/mka.sh
++++ b/core/mka.sh
+@@ -196,6 +196,11 @@ step_kernel() {
+ 
+ # The shim, built from a copy (nothing is written into mapple/loader), its objects checked for absolute addresses.
+ step_shim() {
++    if [ "$SOC" = mt6765 ]; then
++        bash "$TOP/mapple/loader/build-oppo-a31.sh" >/dev/null
++        cp "$TOP/mapple/loader/out/oppo_a31/Image" "$OUT/shim.Image"
++        return
++    fi
+ 	local S=$OBJ/shim
+ 	rm -rf "$S"; mkdir -p "$S"
+ 	(cd "$TOP/mapple/loader/shim" && git ls-files -z -c -o --exclude-standard | rsync -a -0 --files-from=- ./ "$S/")
+@@ -210,6 +215,11 @@ step_shim() {
+ }
+ 
+ step_loader() {
++    if [ "$SOC" = mt6765 ]; then
++        bash "$TOP/mapple/loader/build-oppo-a31.sh" >/dev/null
++        cp "$TOP/mapple/loader/out/oppo_a31/mtkloader.bin" "$P/mtkloader.bin"
++        return
++    fi
+ 	local L=$OBJ/loader touch=none
+ 	rm -rf "$L"; mkdir -p "$L/mtk/loader" "$L/shim"
+ 	(cd "$TOP/mapple/loader/mtk/loader" && git ls-files -z -c -o --exclude-standard | rsync -a -0 --files-from=- ./ "$L/mtk/loader/")
+@@ -236,7 +246,8 @@ step_adt() {
+ 
+ step_payload() {
+ 	local cmdline size max kver c fw=${TOUCH_FW:-} ili=
+-	cmdline=$(merge "$(conf cmdline "$COMMON_CONF") $(conf cmdline "$DEV/device.conf")" "$(conf "${INSTALL}_cmdline" "$DEV/device.conf")")
++	cmdline=$(merge "$(conf cmdline "$COMMON_CONF")" "$(conf cmdline "$DEV/device.conf")")
++	cmdline=$(merge "$cmdline" "$(conf "${INSTALL}_cmdline" "$DEV/device.conf")")
+ 	python3 "$BM/tools/mkpayload.py" "$OUT/kernel" "$OUT/$TARGET_DEVICE.adt" "$P/xnu.bin" --cmdline "$cmdline" >/dev/null
+ 	echo "$cmdline" > "$P/cmdline"
+ 	# for ABL the payload is the boot image's ramdisk as it is; mtkloader takes it in its xnup container, within its window
+@@ -390,6 +401,7 @@ step_audio() {
+ # Mesa from its release tarball (pinned), mapple_gpu_mali's patches on it, then its own build scripts in a copy
+ # of the repository (they build in place); the source is unpacked again when the patches or the Xcode change.
+ step_gpu() {
++    [ "$(conf gpu "$DEV/device.conf")" != none ] || { say "gpu: CPU rendering configured"; return 0; }
+ 	local G=$OBJ/gpu tar p stamp
+ 	tar=$(fetch mesa)
+ 	mkdir -p "$G"
+diff --git a/tools/mkadt.py b/tools/mkadt.py
+index 8bc4af6..e4166e0 100644
+--- a/tools/mkadt.py
++++ b/tools/mkadt.py
+@@ -88,7 +88,7 @@ def load(kind, path, names):
+     return m
+ 
+ 
+-SOC_KEYS = ('NAMES', 'ROOT_COMPAT', 'GICD', 'GICR', 'TIMEBASE', 'VTIMER_INTID', 'CPU_COMPAT', 'CPU_HZ', 'BIG_FROM', 'UFS')
++SOC_KEYS = ('NAMES', 'ROOT_COMPAT', 'GICD', 'GICR', 'TIMEBASE', 'VTIMER_INTID', 'CPU_COMPAT', 'CPU_HZ', 'BIG_FROM')
+ DEVICE_KEYS = ('RAM', 'FB', 'ECID', 'PRODUCT_NAME', 'DISPLAY_GAMUT', 'ABOUT', 'devices')
+ 
+ 
+@@ -168,7 +168,7 @@ def build(soc, dev, seed=None, ufs=False, audio=False, haptics=False, torch=Fals
+             ph(),
+             ('device_type', cstr('cpu')),
+             ('compatible', b''.join(cstr(c) for c in soc.CPU_COMPAT)),
+-            ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
++            ('reg', u32(getattr(soc, 'CPU_REGS', tuple(i << 8 for i in range(8)))[core])),  # actual MPIDR Aff1:Aff0, NOT logical ID
+             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
+             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
+             ('cluster-type', u32(0)),  # homogeneous CLUSTER_TYPE_SMP, not AMP
+@@ -233,11 +233,14 @@ def build(soc, dev, seed=None, ufs=False, audio=False, haptics=False, torch=Fals
+     ])
+ 
+     # The UFS host the phone's boot loader leaves running (absolute physical reg).
+-    ufs_node = node(names['ufs'], [
+-        ph(),
+-        ('compatible', cstr(soc.UFS[0])),
+-        ('reg', u64(soc.UFS[1], soc.UFS[2])),
+-    ])
++    if ufs:
++        if not getattr(soc, 'UFS', None):
++            raise ValueError('UFS requested on a device without a UFS controller')
++        ufs_node = node(names['ufs'], [
++            ph(),
++            ('compatible', cstr(soc.UFS[0])),
++            ('reg', u64(soc.UFS[1], soc.UFS[2])),
++        ])
+ 
+     # pmap_compute_max_asids requires the node even when no overrides are set.
+     # An absent pmap-max-asids property selects XNU's own MAX_ASIDS default.
+diff --git a/tools/mkiosroot-macos.sh b/tools/mkiosroot-macos.sh
+index 93d4f80..511b84d 100755
+--- a/tools/mkiosroot-macos.sh
++++ b/tools/mkiosroot-macos.sh
+@@ -21,6 +21,7 @@ set -euo pipefail
+ [[ $EUID == 0 ]] || { echo "run with sudo (owners must be preserved)" >&2; exit 1; }
+ ipsw=$(cd "$(dirname "$1")" && pwd)/$(basename "$1") out=$2 size=${3:-16g} device=${4:-} extra=${5:-}
+ here=$(cd "$(dirname "$0")" && pwd)
++top=$(cd "$here/../../.." && pwd)
+ RSYNC=/opt/homebrew/bin/rsync
+ [[ -x $RSYNC ]] || { echo "need GNU rsync: brew install rsync" >&2; exit 1; }
+ [[ ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
+@@ -136,7 +137,7 @@ chmod 0600 "$kb"
+ python3 "$here/root-tweaks.py" "$work/root" $device
+ if [[ -x $work/root/usr/libexec/mappled ]]; then
+ 	p=$work/root/System/Library/xpc/launchd.plist
+-	python3 "$here/../../../mapple/userland/tools/launchd-add.py" "$p" "$p" /usr/libexec/mappled
++	python3 "$top/mapple/userland/tools/launchd-add.py" "$p" "$p" /usr/libexec/mappled
+ fi
+ 
+ # Nothing on the volume may still be HFS-compressed.
+diff --git a/tools/root-tweaks-gpu-none.py b/tools/root-tweaks-gpu-none.py
+index 4cd2416..c6a04f0 100644
+--- a/tools/root-tweaks-gpu-none.py
++++ b/tools/root-tweaks-gpu-none.py
+@@ -95,7 +95,8 @@ rel = 'System/Library/FeatureFlags/Domain/ExtensionKit.plist'
+ path = os.path.join(root, rel)
+ with open(path, 'rb') as f:
+     flags = plistlib.load(f)
+-flags.setdefault('enforce_xpc_cache_code_signing', {})['Enabled'] = False
++flags.setdefault('enforce_xpc_cache_code_signing', {}).pop('DevelopmentPhase', None)
++flags['enforce_xpc_cache_code_signing']['Enabled'] = False
+ st = os.stat(path)
+ with open(path, 'wb') as f:
+     plistlib.dump(flags, f)
+@@ -109,6 +110,7 @@ with open(path, 'rb') as f:
+     flags = plistlib.load(f)
+ off = [k for k in flags if k.startswith('Autobahn')]
+ for k in off:
++    flags[k].pop('DevelopmentPhase', None)
+     flags[k]['Enabled'] = False
+ st = os.stat(path)
+ with open(path, 'wb') as f:
+diff --git a/tools/root-tweaks.py b/tools/root-tweaks.py
+index 5c9dc34..851ceb2 100755
+--- a/tools/root-tweaks.py
++++ b/tools/root-tweaks.py
+@@ -181,7 +181,7 @@ def audio(root, plugin):
+             print('VirtualAudio.plugin enabled again')
+         dst = os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL/MappleAudio.driver')
+         if not os.path.isdir(dst):   # mka puts it on the root first
+-            top = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../..')
++            top = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../..'))
+             bundle = os.path.join(top, 'mapple/userland/audio/out/MappleAudio.driver')
+             if not os.path.isdir(bundle):
+                 sys.exit(bundle + ' missing: mapple/userland/audio/build.sh first')
+@@ -228,7 +228,7 @@ def migration(root):
+ 
+ def device_conf(name):
+     """The settings of `device NAME` in device/*/NAME/device.conf of this checkout."""
+-    top = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../..')
++    top = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../..'))
+     paths = glob.glob(os.path.join(top, 'device/*', name, 'device.conf'))
+     if len(paths) != 1:
+         sys.exit('no device.conf for ' + name)

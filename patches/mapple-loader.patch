@@ -1,0 +1,428 @@
+diff --git a/mtk/loader/mtkdbg.h b/mtk/loader/mtkdbg.h
+index 39947ef..404ca4c 100644
+--- a/mtk/loader/mtkdbg.h
++++ b/mtk/loader/mtkdbg.h
+@@ -17,15 +17,24 @@
+ 
+ #include <stdint.h>
+ #include "font8x16.h"
++#include "mtkdbg_mt6765.h"
+ 
++#ifndef SOC_MT6765
+ #define RAMOOPS_CONSOLE      0x4d09f000ULL
+ #define RAMOOPS_CONSOLE_SIZE 0x40000u
++#endif
+ #define RAMOOPS_SIG          0x43474244u
+ /* the pmsg zone: Android's request for one XNU boot comes in it (boot-xnu.sh), the kernel's lines for the
+  * host go out in it (kern.mapple_host_keep) */
++#ifdef SOC_MT6765
++/* No pmsg access until the console and pmsg offsets are verified. */
++#define RAMOOPS_PMSG         0ULL
++#else
+ #define RAMOOPS_PMSG         0x4d0e0000ULL
++#endif
+ #define RAMOOPS_PMSG_SIZE    0x10000u
+ 
++#ifndef SOC_MT6765
+ #define TOPRGU_BASE          0x10007000ULL
+ #define TOPRGU_MODE          (TOPRGU_BASE + 0x00)
+ #define TOPRGU_LENGTH        (TOPRGU_BASE + 0x04)
+@@ -44,11 +53,14 @@
+ #define PANEL_W              1080u
+ #define PANEL_H              2412u
+ #define OVL_FB_LAYER         1
++#endif
+ 
+ #define DISP_MUTEX_EN        0x14001020ULL
+ #define DISP_MUTEX_RUN       0x14001024ULL
+ 
++#ifndef SOC_MT6765
+ #define OVL0_BASE            0x14005000ULL
++#endif
+ #define OVL_SRC_CON          0x02c      /* a bit per layer the hardware composes */
+ #define OVL_L0_CON           0x030
+ #define OVL_L0_PITCH         0x044
+@@ -116,8 +128,18 @@ struct ramoops_hdr {
+ 
+ /* where the console zone is: Android's layout as LK's command line has it, unless the loader has made it bigger
+  * (mtkloader.c, XNU_BIG_PSTORE) */
++#ifdef SOC_MT6765
++/* Temporary log in the loader's own RAM, since the vendor pstore layout is unconfirmed. */
++static unsigned char mt6765_log[4096] __attribute__((aligned(16)));
++#define plog_base ((uint64_t)(uintptr_t)mt6765_log)
++#else
+ static uint64_t plog_base __attribute__((unused)) = RAMOOPS_CONSOLE;
++#endif
++#ifdef SOC_MT6765
++static uint32_t plog_zone __attribute__((unused)) = sizeof(mt6765_log);
++#else
+ static uint32_t plog_zone __attribute__((unused)) = RAMOOPS_CONSOLE_SIZE;
++#endif
+ #define PLOG_HDR  ((volatile struct ramoops_hdr *)plog_base)
+ #define PLOG_DATA ((volatile char *)(plog_base + sizeof(struct ramoops_hdr)))
+ #define PLOG_CAP  (plog_zone - sizeof(struct ramoops_hdr))
+diff --git a/mtk/loader/mtkloader.c b/mtk/loader/mtkloader.c
+index dfae6cf..461c29e 100644
+--- a/mtk/loader/mtkloader.c
++++ b/mtk/loader/mtkloader.c
+@@ -31,10 +31,14 @@
+ /* XNU's view of memory: one contiguous range that nothing else (LK, Android, TEE, ATF, the
+  * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on this board. */
+ /* realme 8i (4 GB): the largest free range, up to dramc-rk0 at 0x13ffff000 (2 GB; DRAM ends at 0x140000000) */
++#ifdef SOC_MT6765
++#define SOC_IS_MT6781 0
++#else
+ #define XNU_PHYS_BASE       0xc0000000ULL
+ #define XNU_MEM_SIZE        0x7fffc000ULL
+ #define DRAM_END_GB         5
+ #define SOC_IS_MT6781       1
++#endif
+ /* Where the system image is put, clear of the kernel, as xnuloader does it (RESIDENT_RD_OFFSET). */
+ #define SYSTEM_PA           (XNU_PHYS_BASE + 0x08000000ULL)
+ /* boot_args.virtBase, as xnuloader/loader.c has it: the kernel's text is 48 MB above it. */
+@@ -121,7 +125,7 @@ _Static_assert(XNU_CORES >= 1 && XNU_CORES <= 7, "one core at least, and one lef
+ #ifndef XNU_BIG_CORES
+ #define XNU_BIG_CORES       0
+ #endif
+-#if SOC_IS_MT6781 && !XNU_BIG_CORES
++#if (SOC_IS_MT6781 && !XNU_BIG_CORES) || defined(SOC_MT6765)
+ /* the realme 8i: its six Cortex-A55s first; the two A76s (6, 7) last, their clock is not set up here (big_cores_clock
+  * is the Hot 20's) */
+ static const uint8_t core_order[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+@@ -493,10 +497,12 @@ static int log_on_screen = !XNU_SHIM;      /* the direct path has no boot-args l
+ 
+ static void out_putc(char c)
+ {
++	#ifndef SOC_MT6765
+ 	if (c == '\n') {
+ 		uart_putc('\r');
+ 	}
+ 	uart_putc(c);
++#endif
+ 	if (log_on_screen) {
+ 		dbg_putc(c);
+ 	} else {
+@@ -641,15 +647,23 @@ static void __attribute__((unused)) cl_nospace(const char *what)
+ 
+ static void marker_set(uint32_t v)
+ {
++	#ifndef SOC_MT6765
+ 	for (int i = 0; i < 3; i++) {
+ 		wr32(MARKER_PA + 64 * i, v);
+ 	}
++#else
++	(void)v;
++#endif
+ }
+ 
+ static uint32_t marker_get(void)
+ {
++	#ifdef SOC_MT6765
++	return 0;
++#else
+ 	uint32_t a = rd32(MARKER_PA), b = rd32(MARKER_PA + 64), c = rd32(MARKER_PA + 128);
+ 	return (a == b || a == c) ? a : (b == c ? b : 0);
++#endif
+ }
+ 
+ /* ---- the display ---- */
+@@ -660,6 +674,10 @@ static uint32_t fb_pitch;
+ /* LK's layer as OVL0 scans it, if it is where LK said; LK's values otherwise. */
+ static void display_find(void)
+ {
++	#ifdef SOC_MT6765
++	fb_base = LK_FB_BASE;
++	fb_pitch = LK_FB_PITCH;
++#else
+ 	uint32_t addr = rd32(OVL0_BASE + OVL_FB(OVL_L0_ADDR));
+ 	uint32_t pitch = rd32(OVL0_BASE + OVL_FB(OVL_L0_PITCH)) & 0xffff;
+ 
+@@ -669,6 +687,7 @@ static void display_find(void)
+ 		fb_base = addr;
+ 		fb_pitch = pitch;
+ 	}
++#endif
+ }
+ 
+ /* Opaque pixels only from here on: XNU's console writes alpha 0. */
+@@ -1734,7 +1753,7 @@ static void read_screen(void)
+  * XNU is back (start.S xnu_return_stub): MMU off, our vectors, our stack. Its log was
+  * linearized and written back to RAM by XNU. Save it, show its end, then reset into Android.
+  */
+-#if (XNU_PARK || XNU_SHIM) && SOC_IS_MT6781
++#if (XNU_PARK || XNU_SHIM) && (SOC_IS_MT6781 || defined(SOC_MT6765))
+ /* LK's device tree: big-endian, read byte by byte (device memory) */
+ #define FDT_BEGIN_NODE      1
+ #define FDT_END_NODE        2
+@@ -1750,7 +1769,7 @@ static uint32_t fdt_get(uint64_t at)
+ }
+ #endif
+ 
+-#if XNU_SHIM && SOC_IS_MT6781
++#if XNU_SHIM && (SOC_IS_MT6781 || defined(SOC_MT6765))
+ static uint32_t lk_bootmode = BOOTMODE_NONE, lk_boottype;
+ 
+ /* where a property of a node just below the root of LK's tree is, or 0 */
+@@ -1813,7 +1832,7 @@ static void lk_bootmode_read(void)
+ }
+ #endif
+ 
+-#if XNU_SHIM && SOC_IS_MT6781
++#if XNU_SHIM && (SOC_IS_MT6781 || defined(SOC_MT6765))
+ #include "../../shim/cmdarg.h"
+ static uint32_t mp_lvts_golden;                    /* 0: not known */
+ 
+@@ -2904,18 +2923,26 @@ static void __attribute__((noreturn)) run_shim(void)
+ 		end += 32 + 16 + ili_blocks[i].len + 16;
+ 	}
+ #endif
++	#ifndef SOC_MT6765
+ 	uint64_t tbl = ((end + 15) & ~15ULL) + CAM_TRIM_BYTES;     /* LK's OPP tables, after the most the touch firmware can take and the camera's trim */
+ 	end = tbl + DVFS_TBL_WORDS * 4;
+ 	uint64_t md = (end + 15) & ~15ULL;      /* LK's modem hand-off, right after the DVFS table (mtk_ccci.c) */
+ 	end = md + md_info_bytes();
++#else
++	end = rd + pi.xnu_size;
++#endif
+ 	out("shim ");
+ 	out_dec(pi.shim_size);
+ 	out(" bytes, MAPPLEPL ");
+ 	out_dec(pi.xnu_size);
+ 	out(" bytes at ");
+ 	out_hex(rd);
+-	out("\n");
++	out(" end "); out_hex(end); out(" dtb "); out_hex(lk_dtb); out("\n");
++#ifdef SOC_MT6765
++	if ((uint64_t)pi.xnu + pi.xnu_size > rd || (lk_dtb >= rd && end > lk_dtb) || end > 0x72000000ULL) {
++#else
+ 	if ((uint64_t)pi.xnu + pi.xnu_size > rd || end > lk_dtb) {   /* LK's tree follows the ramdisk's room */
++#endif
+ 		fail_screen(800);
+ 		out("ERROR: the payload and the touch firmware do not fit before LK's tree\n");
+ 		dbg_delay_ms(5000);
+@@ -2924,7 +2951,9 @@ static void __attribute__((noreturn)) run_shim(void)
+ 	memcpy((void *)rd, pi.xnu, pi.xnu_size);
+ 	uint32_t base_len = 0;                  /* the line as it came (and the safe boot's words), before what else the loader adds */
+ 
++	#ifndef SOC_MT6765
+ 	safe_boot_args((char *)(rd + PAYLOAD_XNU_CMDLINE), record_safe());
++#endif
+ 	while (base_len < cl_max && ((const char *)(rd + PAYLOAD_XNU_CMDLINE))[base_len]) {
+ 		base_len++;
+ 	}
+@@ -2938,6 +2967,7 @@ static void __attribute__((noreturn)) run_shim(void)
+ 		ili_xnu_args((char *)(rd + PAYLOAD_XNU_CMDLINE), fw);
+ 	}
+ #endif
++	#ifndef SOC_MT6765
+ 	lvts_args((char *)(rd + PAYLOAD_XNU_CMDLINE));     /* this phone's thermal calibration, for viva's LVTS code */
+ 	dvfs_args((char *)(rd + PAYLOAD_XNU_CMDLINE), (uint32_t *)tbl);
+ 	md_copy(md);
+@@ -2947,6 +2977,7 @@ static void __attribute__((noreturn)) run_shim(void)
+ 
+ 		cam_trim_copy(tbl - CAM_TRIM_BYTES, info, len);
+ 	}
++#endif
+ 	cl_loader_last((char *)(rd + PAYLOAD_XNU_CMDLINE), base_len, cl_max);     /* the loader's arguments replace the line's own of the same name */
+ 	{
+ 		uint32_t used = 0;
+@@ -2963,12 +2994,17 @@ static void __attribute__((noreturn)) run_shim(void)
+ 
+ 	/* LK scans one of its three buffers; the shim and XNU draw into the first, so that one is scanned */
+ 	display_find();
++#ifdef SOC_MT6765
++	{ uint32_t con = rd32(OVL0_BASE + OVL_L0_CON); wr32(OVL0_BASE + OVL_L0_CON, con & ~(1u << 8));
++	  out("OVL0 CON "); out_hex(con); out(" -> "); out_hex(rd32(OVL0_BASE + OVL_L0_CON)); out("\n"); }
++#else
+ 	display_alpha_off();
+ 	if (!log_on_screen && fb_base != LK_FB_BASE) {    /* the banner where the shim and XNU draw (nothing else clears that buffer) */
+ 		fbc.base = LK_FB_BASE;
+ 		boot_banner();
+ 	}
+ 	wr32(OVL0_BASE + OVL_FB(OVL_L0_ADDR), (uint32_t)LK_FB_BASE);
++#endif
+ 	if (cl_missing[0]) {                    /* on the buffer now scanned, under the picture */
+ 		fbc.base = LK_FB_BASE;
+ 		fail_screen(800);
+@@ -3284,7 +3320,11 @@ static void __attribute__((noreturn)) run_xnu(void)
+ 	 * place to do it from: it would have to carry those hundred kilobytes itself, and it comes
+ 	 * up long after the chip has forgotten them.
+ 	 */
+-	if (!SOC_IS_MT6781) {     /* the Hot 20's touch controller (SPI2) and big cores' PLL */
++	if (!SOC_IS_MT6781
++#ifdef SOC_MT6765
++	    && 0
++#endif
++	) {     /* the Hot 20's touch controller (SPI2) and big cores' PLL */
+ 		touch_bring_up();
+ 		big_cores_clock();
+ 	}
+@@ -4270,6 +4310,56 @@ static int split_banner(int safe)
+ #include "bringup.h"
+ #endif
+ 
++#ifdef SOC_MT6765
++#include "../../shim/msdc_emmc.h"
++void mtkloader_main(uint64_t dtb)
++{
++    lk_dtb = dtb;
++    display_find();
++    fbcon_init(fb_base, fb_pitch, 64, 1);
++    log_on_screen = 1;
++    plog_reset();
++    out("MT6765 Open Mapple bring-up\n");
++    uint64_t mmfr0, isar0, current_el;
++    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
++    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
++    __asm__ volatile("mrs %0, CurrentEL" : "=r"(current_el));
++    out("MMFR0: "); out_hex(mmfr0); out("\n");
++    out("ISAR0: "); out_hex(isar0); out("\n");
++    out("EL: "); out_dec(current_el >> 2); out("\n");
++    out("CNTFRQ: ");
++    out_dec(dbg_freq());
++    out("\n");
++#ifdef MT6765_MSDC_PROBE
++    uint64_t first, count;
++    int status = msdc_find_gpt_part("boot", &first, &count);
++    out("Read-only GPT boot lookup: ");
++    if (!status) {
++        out_hex(first);
++        out(" sectors: ");
++        out_dec(count);
++    } else {
++        out("failed ");
++        out_hex((uint32_t)status);
++    }
++    out("\n");
++#endif
++    out("FB: "); out_hex(fb_base); out(" pitch: "); out_dec(fb_pitch); out(" OVL0: "); out_hex(OVL0_BASE); out("\n");
++    out("OVL0 CON="); out_hex(rd32(OVL0_BASE + OVL_L0_CON));
++    out(" ADDR="); out_hex(rd32(OVL0_BASE + OVL_L0_ADDR)); out("\n");
++    /* No inherited MT6781 key, pmsg, display, touch or power probes. */
++    if (MENU_DEFAULT_XNU && ((current_el >> 2) == 1 || (current_el >> 2) == 2) && ((mmfr0 >> 28) & 0xf) == 0) {
++        out("Entering shim (EL2->EL1 drop) in 2s\n");
++        dbg_delay_ms(2000);
++        run_shim();
++    }
++    if (!MENU_DEFAULT_XNU) {
++        out("Diag mode: chaining Android in 8s\n");
++        dbg_delay_ms(8000);
++    }
++    chain_android();
++}
++#else
+ void mtkloader_main(uint64_t dtb)
+ {
+ #if PASS_THROUGH
+@@ -4389,3 +4479,4 @@ void mtkloader_main(uint64_t dtb)
+ 	run_xnu();
+ #endif
+ }
++#endif
+diff --git a/shim/console.h b/shim/console.h
+index a49deae..55e2dee 100644
+--- a/shim/console.h
++++ b/shim/console.h
+@@ -1,7 +1,12 @@
+ #pragma once
+ #include <stdint.h>
+ 
+-#if defined(SPACED)
++#if defined(SOC_MT6765)
++#define FB_BASE 0x7b2b0000UL
++#define FB_W 720
++#define FB_H 1600
++#define FB_STRIDE 2944
++#elif defined(SPACED)
+ #define FB_BASE		0x771b0000UL	/* LK atag,videolfb fb_base, the first of its three buffers */
+ #define FB_W		1080
+ #define FB_H		2412
+diff --git a/shim/loader.c b/shim/loader.c
+index 872360e..661b063 100644
+--- a/shim/loader.c
++++ b/shim/loader.c
+@@ -97,6 +97,7 @@ const char *loader_boot(uintptr_t dtb)
+ 	uint64_t phys_base = p->phys_base, mem_size = p->mem_size;
+ #ifdef MT6781_SHIM
+ 	int nholes = -1;
++	#ifndef SOC_MT6765
+ 	if (!has_arg(cmdline, line_len, "mp_mem4g=0")) {
+ 		uint64_t end = p->phys_base + p->mem_size;
+ 		uint64_t adt = p->kernel_end - p->virt_base + DRAM_BASE;
+@@ -120,6 +121,11 @@ const char *loader_boot(uintptr_t dtb)
+ 			con_str("MEM4G", "no usable hole list: the 2 GB layout");
+ 		}
+ 	}
++#else
++	/* First bring-up uses only the verified, contiguous top RAM bank. */
++	if (phys_base != 0xc0000000ULL || !mem_size || mem_size > 0xfe000000ULL)
++		return "MT6765 payload RAM outside verified window";
++#endif
+ #endif
+ 	pa_of_va_base = phys_base - p->virt_base;
+ 
+diff --git a/shim/start.S b/shim/start.S
+index e7fa3d7..ec341d2 100644
+--- a/shim/start.S
++++ b/shim/start.S
+@@ -18,9 +18,51 @@ _head:
+ 
+ 	.text
+ 	.globl _start
++/* Drop EL2 -> EL1h (AArch64), enabling EL1 timers, FP/SIMD, and GICv3 sysregs. Clobbers x1-x3. */
++drop_to_el1:
++	mrs	x1, CurrentEL
++	lsr	x1, x1, #2
++	cmp	x1, #2
++	b.ne	9f
++	/* Generic timer: allow EL1 access to physical counter/timer, virtual offset 0 */
++	mov	x1, #3
++	msr	cnthctl_el2, x1
++	msr	cntvoff_el2, xzr
++	/* HCR_EL2.RW=1 (AArch64 EL1), no traps */
++	mov	x1, #(1 << 31)
++	msr	hcr_el2, x1
++	/* Disable FP/SIMD, debug, and CP15 traps to EL2 */
++	msr	cptr_el2, xzr
++	msr	hstr_el2, xzr
++	msr	mdcr_el2, xzr
++	/* Virtual IDs = physical IDs */
++	mrs	x1, midr_el1
++	msr	vpidr_el2, x1
++	mrs	x1, mpidr_el1
++	msr	vmpidr_el2, x1
++	/* GICv3: allow EL1 system-register access if GIC sysregs implemented */
++	mrs	x1, id_aa64pfr0_el1
++	ubfx	x1, x1, #24, #4
++	cbz	x1, 8f
++	mrs	x1, s3_4_c12_c9_5	/* ICC_SRE_EL2 */
++	orr	x1, x1, #1		/* SRE */
++	orr	x1, x1, #8		/* Enable */
++	msr	s3_4_c12_c9_5, x1
++	isb
++	msr	s3_4_c12_c11_0, xzr	/* ICH_HCR_EL2 = 0 */
++8:	/* SCTLR_EL1: MMU/caches off, LE, RES1 bits */
++	ldr	x1, =0x30d00800
++	msr	sctlr_el1, x1
++	mov	x1, #0x3c5		/* EL1h, DAIF masked */
++	msr	spsr_el2, x1
++	msr	elr_el2, x30
++	eret
++9:	ret
++
+ _start:
+ 	msr	daifset, #0xf
+-	mov	x19, x0			/* DTB pointer from ABL */
++	mov	x19, x0			/* DTB pointer from LK/ABL */
++	bl	drop_to_el1
+ 	msr	spsel, #1
+ 	adr	x1, _stack_top
+ 	mov	sp, x1
+@@ -43,6 +85,7 @@ _start:
+ 	.globl secondary_entry
+ secondary_entry:
+ 	msr	daifset, #0xf
++	bl	drop_to_el1
+ 	msr	spsel, #1
+ 	adr	x1, _sec_stacks
+ 	add	x1, x1, x0, lsl #12

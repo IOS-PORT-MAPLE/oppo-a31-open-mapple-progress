@@ -1,0 +1,19 @@
+# Initial bring-up boot-args (Step 1 -> Step 2 only).
+# Add one argument per hardware step behind bootrec / record once storage works.
+mp_touch=0
+mp_conlog=0
+mp_fb_noconsole=1
+mp_bootrec=0
+mp_bootrec_nowrite=1
+mp_mem4g=0
+unentitled_ios_sim_launch=1
+ignition_level=1
+launchd_unsecure_cache=1
+cpus=1
+mp_usblink=0
+mp_cpufreq=0
+mp_therm=0
+mp_gauge=0
+mp_gpu=0
+mp_wifi_steps=0
+mp_bt_steps=0
